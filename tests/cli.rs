@@ -49,7 +49,8 @@ fn run(args: &[&str], stdin_data: Option<&[u8]>) -> Output {
         });
     let mut child = cmd.spawn().expect("spawn cypher");
     if let Some(data) = stdin_data {
-        if let Err(err) = child.stdin.take().unwrap().write_all(data) {
+        let write_result = child.stdin.take().unwrap().write_all(data);
+        if let Err(err) = write_result {
             // The process may reject arguments and exit before reading stdin.
             assert_eq!(
                 err.kind(),
