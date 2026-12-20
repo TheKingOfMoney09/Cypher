@@ -1,0 +1,4 @@
+/target/
+*.godel
+.DS_Store
+Thumbs.db
