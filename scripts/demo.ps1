@@ -39,8 +39,8 @@ Write-Host "1) Encrypting with password 'my-secret-key'..."
 $enc = Invoke-Cypher "encode `"$cipherFile`"" (New-Input 'enc.txt' 'my-secret-key' $message)
 Write-Host $enc.Output
 Write-Host ("   file size: {0} bytes" -f (Get-Item $cipherFile).Length)
-$header = ([System.IO.File]::ReadAllBytes($cipherFile)[0..47] | ForEach-Object { $_.ToString('x2') }) -join ' '
-Write-Host "   first 48 bytes (header: magic + salt + nonce):"
+$header = ([System.IO.File]::ReadAllBytes($cipherFile)[0..23] | ForEach-Object { $_.ToString('x2') }) -join ' '
+Write-Host "   first 24 bytes (header: magic + salt):"
 Write-Host "   $header"
 
 Write-Host ""
@@ -50,20 +50,20 @@ Write-Host $dec.Output
 Write-Host ("   exit code: {0}" -f $dec.Code)
 
 Write-Host ""
-Write-Host "3) Trying the wrong password..."
-$bad = Invoke-Cypher "decode `"$cipherFile`"" (New-Input 'bad.txt' 'wrong-key' '')
-Write-Host $bad.Output
-Write-Host ("   exit code: {0}" -f $bad.Code)
+Write-Host "3) Decrypting with a different password (must still succeed, with a different message)..."
+$other = Invoke-Cypher "decode `"$cipherFile`"" (New-Input 'other.txt' 'different-password' '')
+Write-Host $other.Output
+Write-Host ("   exit code: {0}" -f $other.Code)
 
 Write-Host ""
-Write-Host "4) Encrypting the same message again (salt/nonce make it different)..."
+Write-Host "4) Encrypting the same message again (fresh salt => different file/permutation)..."
 $cipherFile2 = Join-Path $work 'message2.godel'
 $enc2 = Invoke-Cypher "encode `"$cipherFile2`"" (New-Input 'enc2.txt' 'my-secret-key' $message)
 Write-Host $enc2.Output
 $hex1 = ([System.IO.File]::ReadAllBytes($cipherFile) | ForEach-Object { $_.ToString('x2') }) -join ''
 $hex2 = ([System.IO.File]::ReadAllBytes($cipherFile2) | ForEach-Object { $_.ToString('x2') }) -join ''
 $same = $hex1 -eq $hex2
-Write-Host ("   ciphertexts identical? {0}" -f $same)
+Write-Host ("   files identical? {0}" -f $same)
 
 Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ""

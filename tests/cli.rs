@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const BIN: &str = env!("CARGO_BIN_EXE_cypher");
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// Long enough (20 distinct tokens) that two independent random permutations
+/// are different with overwhelming probability.
+const DISTINCT_MESSAGE: &str = "The quick brown fox jumps over the lazy dog while seven wizards quietly pack bright jade boxes.";
+
 struct TempDir {
     path: PathBuf,
 }
@@ -106,8 +110,8 @@ fn roundtrip_short_message() {
 
     // The file starts with the documented magic header.
     let bytes = fs::read(&file).unwrap();
-    assert_eq!(&bytes[..8], b"GODELC01");
-    assert!(bytes.len() > 48);
+    assert_eq!(&bytes[..8], b"GODELC02");
+    assert!(bytes.len() > 24);
 }
 
 #[test]
@@ -122,18 +126,24 @@ fn roundtrip_preserves_whitespace_and_newlines() {
 }
 
 #[test]
-fn roundtrip_whitespace_password_with_spaces() {
+fn password_with_spaces_is_preserved_and_wrong_key_still_decodes() {
     let dir = TempDir::new("spaces-key");
-    let file = encode_file(&dir, "k.godel", "  key with spaces  ", "hello");
+    let file = encode_file(&dir, "k.godel", "  key with spaces  ", DISTINCT_MESSAGE);
     let out = decode(&file, "  key with spaces  ");
     assert!(out.status.success(), "decode failed: {}", stderr(&out));
-    assert_eq!(message_from_stdout(&stdout(&out)), "hello");
+    assert_eq!(message_from_stdout(&stdout(&out)), DISTINCT_MESSAGE);
 
-    let bad = decode(&file, "key with spaces");
+    // Trimming the key must not unlock the original message, but it must still
+    // decode to a different message instead of failing.
+    let other = decode(&file, "key with spaces");
     assert!(
-        !bad.status.success(),
-        "trimmed key must not unlock the file"
+        other.status.success(),
+        "wrong key must still decode: {}",
+        stderr(&other)
     );
+    let other_text = stdout(&other);
+    assert!(other_text.contains("Message: "), "stdout: {other_text}");
+    assert_ne!(message_from_stdout(&other_text), DISTINCT_MESSAGE);
 }
 
 #[test]
@@ -175,33 +185,88 @@ fn message_over_256_tokens_roundtrips() {
 }
 
 #[test]
-fn wrong_password_fails_loudly() {
+fn wrong_password_gives_a_different_message_without_blocking() {
     let dir = TempDir::new("wrongkey");
-    let file = encode_file(&dir, "secret.godel", "correct-key", "The quick brown fox");
+    let file = encode_file(&dir, "secret.godel", "correct-key", DISTINCT_MESSAGE);
+
     let out = decode(&file, "wrong-key");
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("wrong secret key or corrupted file"));
-    assert!(!stdout(&out).contains("Message:"));
+    assert!(
+        out.status.success(),
+        "wrong key must decode, not fail: {}",
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("Decoded "), "stdout: {text}");
+    assert!(text.contains("Message: "), "stdout: {text}");
+    let wrong_message = message_from_stdout(&text);
+    assert_ne!(wrong_message, DISTINCT_MESSAGE);
+
+    // Same wrong key is deterministic for the same file.
+    let again = decode(&file, "wrong-key");
+    assert!(again.status.success());
+    assert_eq!(message_from_stdout(&stdout(&again)), wrong_message);
+
+    // A different wrong key gives another message.
+    let other = decode(&file, "another-wrong-key");
+    assert!(other.status.success());
+    let other_message = message_from_stdout(&stdout(&other));
+    assert_ne!(other_message, DISTINCT_MESSAGE);
+    assert_ne!(other_message, wrong_message);
 }
 
 #[test]
-fn tampered_file_fails_loudly() {
-    let dir = TempDir::new("tamper");
-    let file = encode_file(&dir, "secret.godel", "k", "tamper test message");
-    let mut bytes = fs::read(&file).unwrap();
+fn wrong_password_on_unicode_still_produces_output() {
+    let dir = TempDir::new("wrongkey-unicode");
+    let message = "Săptămâna fructelor și legumelor — 日本語 🚀";
+    let file = encode_file(&dir, "unicode.godel", "parola", message);
+    let out = decode(&file, "altă-parolă");
+    assert!(
+        out.status.success(),
+        "wrong key must decode, not fail: {}",
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("Message: "));
+}
 
-    // Flip a bit in the nonce region.
-    bytes[30] ^= 1;
+#[test]
+fn corrupted_file_is_rejected() {
+    let dir = TempDir::new("corrupt");
+    let file = encode_file(&dir, "secret.godel", "k", "corruption test message");
+
+    // Bad magic.
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[0] ^= 1;
     fs::write(&file, &bytes).unwrap();
     let out = decode(&file, "k");
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("wrong secret key or corrupted file"));
+    assert!(stderr(&out).contains("not a Cypher file"));
 
-    // A truncated file is rejected with a clear error.
-    fs::write(&file, &bytes[..20]).unwrap();
+    // Truncated header.
+    fs::write(&file, &bytes[..12]).unwrap();
     let out = decode(&file, "k");
     assert!(!out.status.success());
     assert!(stderr(&out).contains("truncated"));
+
+    // Header followed by an all-zero Gödel number.
+    let mut zero_number = vec![0u8; 24];
+    zero_number[..8].copy_from_slice(b"GODELC02");
+    fs::write(&file, &zero_number).unwrap();
+    let out = decode(&file, "k");
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("invalid Gödel number"));
+}
+
+#[test]
+fn odd_godel_number_is_rejected_as_non_canonical() {
+    let dir = TempDir::new("odd-number");
+    let file = encode_file(&dir, "secret.godel", "k", "canonical test message");
+    let mut bytes = fs::read(&file).unwrap();
+    // Flipping the last bit makes N odd; the required factor 2 is missing.
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    let out = decode(&file, "k");
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("not a canonical Gödel number"));
 }
 
 #[test]
