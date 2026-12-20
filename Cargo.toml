@@ -2,11 +2,12 @@
 name = "cypher"
 version = "0.2.0"
 edition = "2024"
-description = "Key-scrambled Gödel cipher: tokenize text, permute the tokens with a password-derived permutation, then frame the result as a classical Gödel number."
+description = "Key-scrambled Gödel cipher: permute tokens with a password-derived permutation and expose the Gödel-number payload as a giant decimal number, Base64 text, or an optional binary file."
 readme = "README.md"
 
 [dependencies]
 argon2 = "0.6.0"
+base64 = "0.22.1"
 chacha20 = { version = "0.10.2", features = ["rng"] }
 getrandom = "0.4.4"
 num-bigint = "0.5.1"

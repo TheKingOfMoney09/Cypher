@@ -22,6 +22,8 @@
 use crate::godel::{self, GodelError};
 use crate::tokens::{self, TokenError};
 use argon2::Argon2;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20::ChaCha20Rng;
 use num_bigint::BigUint;
 use rand_core::{Rng, SeedableRng};
@@ -47,10 +49,29 @@ const KEY_LEN: usize = 32;
 /// Result of [`encrypt_text`].
 #[derive(Debug, Clone)]
 pub struct Encrypted {
-    /// Complete Cypher file bytes (header + big-endian Gödel number).
+    /// Complete Cypher payload bytes (header + big-endian Gödel number).
     pub data: Vec<u8>,
     /// Number of `cl100k_base` tokens in the message.
     pub token_count: usize,
+}
+
+impl Encrypted {
+    /// Returns the payload as one giant decimal integer string.
+    ///
+    /// The whole payload (magic, salt, and Gödel number) is read as a
+    /// big-endian unsigned integer, so the text is self-contained. Use
+    /// [`number_to_data`] or [`decrypt_number`] to turn it back into a message.
+    pub fn to_number(&self) -> String {
+        data_to_number(&self.data)
+    }
+
+    /// Returns the payload as standard padded Base64 text.
+    ///
+    /// The text is self-contained; use [`base64_to_data`] or
+    /// [`decrypt_base64`] to turn it back into a message.
+    pub fn to_base64(&self) -> String {
+        BASE64.encode(&self.data)
+    }
 }
 
 /// Result of [`decrypt_file`].
@@ -78,6 +99,10 @@ pub enum Error {
     InvalidNumber(GodelError),
     /// The decoded token stream is malformed.
     InvalidTokens(TokenError),
+    /// Encoded text was not a valid decimal integer.
+    InvalidDecimal,
+    /// Encoded text was not valid Base64.
+    InvalidBase64,
     /// The tokenizer could not be initialized.
     TokenizerInit,
     /// The decoded tokens could not be detokenized.
@@ -97,6 +122,10 @@ impl fmt::Display for Error {
             Error::BadMagic => write!(f, "not a Cypher file (bad or unsupported magic header)"),
             Error::InvalidNumber(e) => write!(f, "invalid Gödel number in file: {e}"),
             Error::InvalidTokens(e) => write!(f, "invalid token stream: {e}"),
+            Error::InvalidDecimal => {
+                write!(f, "encoded text is not a valid decimal number")
+            }
+            Error::InvalidBase64 => write!(f, "encoded text is not valid Base64"),
             Error::TokenizerInit => write!(f, "failed to initialize the cl100k_base tokenizer"),
             Error::TokenDetokenize => write!(f, "failed to detokenize the message"),
         }
@@ -259,6 +288,63 @@ pub fn decrypt_file(password: &str, file: &[u8]) -> Result<Decrypted, Error> {
         text,
         token_count: tokens.len(),
     })
+}
+
+/// Converts raw Cypher payload bytes into one giant decimal number string.
+///
+/// The payload is interpreted as a big-endian unsigned integer. Because the
+/// payload begins with the nonzero magic byte `G`, converting back preserves
+/// every byte.
+pub fn data_to_number(data: &[u8]) -> String {
+    BigUint::from_bytes_be(data).to_str_radix(10)
+}
+
+/// Parses decimal text (whitespace and line wraps are ignored) back into raw
+/// Cypher payload bytes.
+pub fn number_to_data(text: &str) -> Result<Vec<u8>, Error> {
+    let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::InvalidDecimal);
+    }
+    let value = BigUint::parse_bytes(digits.as_bytes(), 10).ok_or(Error::InvalidDecimal)?;
+    Ok(value.to_bytes_be())
+}
+
+/// Encodes raw Cypher payload bytes as standard padded Base64 text.
+pub fn data_to_base64(data: &[u8]) -> String {
+    BASE64.encode(data)
+}
+
+/// Parses Base64 text (whitespace and line wraps are ignored) back into raw
+/// Cypher payload bytes.
+pub fn base64_to_data(text: &str) -> Result<Vec<u8>, Error> {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return Err(Error::InvalidBase64);
+    }
+    BASE64
+        .decode(compact.as_bytes())
+        .map_err(|_| Error::InvalidBase64)
+}
+
+/// Decodes a decimal-number text representation of a Cypher payload.
+///
+/// Like [`decrypt_file`], a structurally valid payload always decodes: the
+/// right password restores the message, any other password gives a different
+/// arrangement of the tokens.
+pub fn decrypt_number(password: &str, number_text: &str) -> Result<Decrypted, Error> {
+    let data = number_to_data(number_text)?;
+    decrypt_file(password, &data)
+}
+
+/// Decodes a Base64 text representation of a Cypher payload.
+///
+/// Like [`decrypt_file`], a structurally valid payload always decodes: the
+/// right password restores the message, any other password gives a different
+/// arrangement of the tokens.
+pub fn decrypt_base64(password: &str, base64_text: &str) -> Result<Decrypted, Error> {
+    let data = base64_to_data(base64_text)?;
+    decrypt_file(password, &data)
 }
 
 #[cfg(test)]
@@ -428,5 +514,104 @@ mod tests {
         // Number bytes never start with zero because the top prime always has
         // exponent >= 1.
         assert_ne!(enc.data[HEADER_LEN], 0);
+    }
+
+    #[test]
+    fn giant_number_text_roundtrips() {
+        let enc = encrypt_text("my-secret-key", DISTINCT_MESSAGE).unwrap();
+        let number = enc.to_number();
+        assert!(number.bytes().all(|b| b.is_ascii_digit()));
+        assert!(number.len() > enc.data.len()); // decimal digits outnumber bytes
+        assert_eq!(number_to_data(&number).unwrap(), enc.data);
+
+        let dec = decrypt_number("my-secret-key", &number).unwrap();
+        assert_eq!(dec.text, DISTINCT_MESSAGE);
+        assert_eq!(dec.token_count, enc.token_count);
+
+        // Wrong keys still decode to different messages, never failing.
+        let wrong = decrypt_number("wrong-key", &number).unwrap();
+        assert_ne!(wrong.text, DISTINCT_MESSAGE);
+        assert_eq!(wrong.token_count, enc.token_count);
+    }
+
+    #[test]
+    fn base64_text_roundtrips() {
+        let enc = encrypt_text("my-secret-key", DISTINCT_MESSAGE).unwrap();
+        let encoded = enc.to_base64();
+        assert_eq!(encoded, data_to_base64(&enc.data));
+        assert!(!encoded.chars().any(|c| c.is_whitespace()));
+        assert_eq!(base64_to_data(&encoded).unwrap(), enc.data);
+
+        let dec = decrypt_base64("my-secret-key", &encoded).unwrap();
+        assert_eq!(dec.text, DISTINCT_MESSAGE);
+        assert_eq!(dec.token_count, enc.token_count);
+
+        let wrong = decrypt_base64("wrong-key", &encoded).unwrap();
+        assert_ne!(wrong.text, DISTINCT_MESSAGE);
+        assert_eq!(wrong.token_count, enc.token_count);
+    }
+
+    #[test]
+    fn text_formats_roundtrip_unicode_whitespace_and_empty() {
+        for message in [
+            "",
+            "  leading and trailing spaces  ",
+            "line one\nline two\twith tabs\n",
+            "Săptămâna fructelor și legumelor — 日本語 🚀",
+        ] {
+            let enc = encrypt_text("k", message).unwrap();
+            assert_eq!(decrypt_number("k", &enc.to_number()).unwrap().text, message);
+            assert_eq!(decrypt_base64("k", &enc.to_base64()).unwrap().text, message);
+        }
+    }
+
+    #[test]
+    fn decimal_parser_ignores_line_wrapping_and_spaces() {
+        let enc = encrypt_text("k", "line wrapped number").unwrap();
+        let number = enc.to_number();
+        let wrapped: String = number
+            .as_bytes()
+            .chunks(37)
+            .map(|chunk| format!("  {}\r\n", from_utf8(chunk).unwrap()))
+            .collect();
+        assert_eq!(number_to_data(&wrapped).unwrap(), enc.data);
+        // Leading zeros and spaces are tolerated as long as all characters are digits.
+        let padded = format!("\n\t 000{number} \n");
+        assert_eq!(number_to_data(&padded).unwrap(), enc.data);
+    }
+
+    #[test]
+    fn decimal_parser_rejects_non_digits() {
+        for bad in ["", "   \n\t", "12a3", "-5", "+5", "0x47", "12 34x"] {
+            assert_eq!(number_to_data(bad).unwrap_err(), Error::InvalidDecimal);
+        }
+    }
+
+    #[test]
+    fn base64_parser_ignores_line_wrapping_and_spaces() {
+        let enc = encrypt_text("k", "line wrapped base64").unwrap();
+        let encoded = enc.to_base64();
+        let wrapped: String = encoded
+            .as_bytes()
+            .chunks(41)
+            .map(|chunk| format!(" {}\r\n", from_utf8(chunk).unwrap()))
+            .collect();
+        assert_eq!(base64_to_data(&wrapped).unwrap(), enc.data);
+    }
+
+    #[test]
+    fn base64_parser_rejects_invalid_text() {
+        for bad in ["", "   \n\t", "not base64!", "@@@@", "AAAAA"] {
+            assert_eq!(base64_to_data(bad).unwrap_err(), Error::InvalidBase64);
+        }
+    }
+
+    #[test]
+    fn text_encodings_of_unicode_payload_validate_header() {
+        let enc = encrypt_text("k", "unicode ✓ payload").unwrap();
+        assert_eq!(enc.to_number(), data_to_number(&enc.data));
+        assert_eq!(enc.to_base64(), data_to_base64(&enc.data));
+        assert_eq!(number_to_data(&enc.to_number()).unwrap()[..8], *MAGIC);
+        assert_eq!(base64_to_data(&enc.to_base64()).unwrap()[..8], *MAGIC);
     }
 }

@@ -334,6 +334,257 @@ fn usage_and_help() {
     assert!(stderr(&bad_mode).contains("unknown mode"));
 }
 
+fn run_text_mode(mode: &str, key: &str, payload: &str) -> Output {
+    let mut stdin = Vec::new();
+    stdin.extend_from_slice(key.as_bytes());
+    stdin.push(b'\n');
+    stdin.extend_from_slice(payload.as_bytes());
+    run(&[mode], Some(&stdin))
+}
+
+fn encode_text(mode: &str, key: &str, message: &str) -> String {
+    let out = run_text_mode(mode, key, message);
+    assert!(out.status.success(), "{mode} failed: {}", stderr(&out));
+    let encoded = stdout(&out).trim().to_string();
+    assert!(!encoded.is_empty(), "{mode} printed nothing on stdout");
+    assert!(
+        stderr(&out).contains("Encoded "),
+        "{mode} stderr: {}",
+        stderr(&out)
+    );
+    encoded
+}
+
+#[test]
+fn text_number_mode_roundtrips_and_wrong_key_gives_different_message() {
+    let number = encode_text("encode-number", "correct-key", DISTINCT_MESSAGE);
+    assert!(number.bytes().all(|b| b.is_ascii_digit()));
+    assert!(number.len() > 1000, "expected a giant number");
+
+    let out = run_text_mode("decode-number", "correct-key", &number);
+    assert!(out.status.success(), "decode failed: {}", stderr(&out));
+    assert_eq!(stdout(&out), DISTINCT_MESSAGE);
+    assert!(
+        stderr(&out).contains("Decoded "),
+        "stderr: {}",
+        stderr(&out)
+    );
+
+    let wrong = run_text_mode("decode-number", "wrong-key", &number);
+    assert!(
+        wrong.status.success(),
+        "wrong key must decode: {}",
+        stderr(&wrong)
+    );
+    let wrong_text = stdout(&wrong);
+    assert_ne!(wrong_text, DISTINCT_MESSAGE);
+    assert!(!wrong_text.is_empty());
+    assert!(
+        stderr(&wrong).contains("Decoded "),
+        "stderr: {}",
+        stderr(&wrong)
+    );
+
+    // Same wrong key is deterministic; another wrong key differs again.
+    let again = run_text_mode("decode-number", "wrong-key", &number);
+    assert!(again.status.success());
+    assert_eq!(stdout(&again), wrong_text);
+
+    let other = run_text_mode("decode-number", "another-wrong-key", &number);
+    assert!(other.status.success());
+    let other_text = stdout(&other);
+    assert_ne!(other_text, DISTINCT_MESSAGE);
+    assert_ne!(other_text, wrong_text);
+}
+
+#[test]
+fn text_base64_mode_roundtrips_and_wrong_key_gives_different_message() {
+    let encoded = encode_text("encode-base64", "correct-key", DISTINCT_MESSAGE);
+    assert!(
+        encoded.starts_with("R09ERUxD"),
+        "unexpected Base64 header prefix"
+    );
+    assert!(
+        encoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    );
+
+    let out = run_text_mode("decode-base64", "correct-key", &encoded);
+    assert!(out.status.success(), "decode failed: {}", stderr(&out));
+    assert_eq!(stdout(&out), DISTINCT_MESSAGE);
+    assert!(
+        stderr(&out).contains("Decoded "),
+        "stderr: {}",
+        stderr(&out)
+    );
+
+    let wrong = run_text_mode("decode-base64", "wrong-key", &encoded);
+    assert!(
+        wrong.status.success(),
+        "wrong key must decode: {}",
+        stderr(&wrong)
+    );
+    let wrong_text = stdout(&wrong);
+    assert_ne!(wrong_text, DISTINCT_MESSAGE);
+    assert!(
+        stderr(&wrong).contains("Decoded "),
+        "stderr: {}",
+        stderr(&wrong)
+    );
+}
+
+#[test]
+fn text_number_accepts_line_wrapped_and_padded_text() {
+    let message = "Wrap the giant number across lines, with spaces too.";
+    let number = encode_text("encode-number", "k", message);
+    let wrapped: String = number
+        .as_bytes()
+        .chunks(53)
+        .map(|chunk| format!("  {}\r\n", std::str::from_utf8(chunk).unwrap()))
+        .collect();
+    let padded = format!("\n\t 000{wrapped} \n");
+
+    let out = run_text_mode("decode-number", "k", &padded);
+    assert!(out.status.success(), "decode failed: {}", stderr(&out));
+    assert_eq!(stdout(&out), message);
+}
+
+#[test]
+fn text_base64_accepts_line_wrapped_text() {
+    let message = "Wrap the Base64 output across lines as well.";
+    let encoded = encode_text("encode-base64", "k", message);
+    let wrapped: String = encoded
+        .as_bytes()
+        .chunks(47)
+        .map(|chunk| format!(" {}\n", std::str::from_utf8(chunk).unwrap()))
+        .collect();
+
+    let out = run_text_mode("decode-base64", "k", &wrapped);
+    assert!(out.status.success(), "decode failed: {}", stderr(&out));
+    assert_eq!(stdout(&out), message);
+}
+
+#[test]
+fn text_modes_preserve_whitespace_unicode_and_empty_message() {
+    for message in [
+        "",
+        "  leading and trailing spaces  ",
+        "line one\nline two with trailing spaces   \n\nlast line without newline",
+        "\ttabs\tand newlines\ninside \n",
+        "Săptămâna fructelor și legumelor — 日本語 🚀",
+    ] {
+        for (encode_mode, decode_mode) in [
+            ("encode-number", "decode-number"),
+            ("encode-base64", "decode-base64"),
+        ] {
+            let encoded = encode_text(encode_mode, "parola", message);
+            let out = run_text_mode(decode_mode, "parola", &encoded);
+            assert!(
+                out.status.success(),
+                "{decode_mode} failed: {}",
+                stderr(&out)
+            );
+            assert_eq!(stdout(&out), message, "roundtrip via {encode_mode}");
+        }
+    }
+}
+
+#[test]
+fn text_base64_mode_handles_more_than_256_tokens() {
+    let message = vec!["the"; 300].join(" ");
+    let encoded = encode_text("encode-base64", "k", &message);
+    let out = run_text_mode("decode-base64", "k", &encoded);
+    assert!(out.status.success(), "decode failed: {}", stderr(&out));
+    assert_eq!(stdout(&out), message);
+}
+
+#[test]
+fn text_modes_reject_malformed_encoded_text() {
+    let bad_number = run_text_mode("decode-number", "k", "not-a-number");
+    assert!(!bad_number.status.success());
+    assert!(stderr(&bad_number).contains("not a valid decimal number"));
+    assert!(stdout(&bad_number).is_empty());
+
+    let bad_base64 = run_text_mode("decode-base64", "k", "!!!! not base64 !!!!");
+    assert!(!bad_base64.status.success());
+    assert!(stderr(&bad_base64).contains("not valid Base64"));
+    assert!(stdout(&bad_base64).is_empty());
+
+    let empty_number = run_text_mode("decode-number", "k", "");
+    assert!(!empty_number.status.success());
+    assert!(stderr(&empty_number).contains("not a valid decimal number"));
+
+    let empty_base64 = run_text_mode("decode-base64", "k", "   \n\t");
+    assert!(!empty_base64.status.success());
+    assert!(stderr(&empty_base64).contains("not valid Base64"));
+}
+
+#[test]
+fn text_modes_reject_empty_key_and_extra_arguments() {
+    let empty_key = run_text_mode("encode-number", "", "hello");
+    assert!(!empty_key.status.success());
+    assert!(stderr(&empty_key).contains("secret key cannot be empty"));
+    assert!(stdout(&empty_key).is_empty());
+
+    let extra = run(&["encode-number", "unexpected"], Some(b"k\nhello"));
+    assert!(!extra.status.success());
+    assert!(stderr(&extra).contains("unknown argument 'unexpected'"));
+
+    let extra = run(&["decode-base64", "unexpected"], Some(b"k\nAAAA"));
+    assert!(!extra.status.success());
+    assert!(stderr(&extra).contains("unknown argument 'unexpected'"));
+}
+
+#[test]
+fn text_modes_do_not_create_files() {
+    let dir = TempDir::new("text-only");
+    // Run from an empty directory: text modes must leave it empty.
+    let before = fs::read_dir(&dir.path).unwrap().count();
+    let out = Command::new(BIN)
+        .args(["encode-number"])
+        .current_dir(&dir.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"k\nhello text mode")?;
+            child.wait_with_output()
+        })
+        .expect("spawn cypher");
+    assert!(out.status.success(), "encode failed: {}", stderr(&out));
+    let number = stdout(&out).trim().to_string();
+
+    let out = Command::new(BIN)
+        .args(["decode-number"])
+        .current_dir(&dir.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(format!("k\n{number}").as_bytes())?;
+            child.wait_with_output()
+        })
+        .expect("spawn cypher");
+    assert!(out.status.success(), "decode failed: {}", stderr(&out));
+    assert_eq!(stdout(&out), "hello text mode");
+    assert_eq!(
+        fs::read_dir(&dir.path).unwrap().count(),
+        before,
+        "text modes must not create files"
+    );
+}
+
 #[test]
 fn ciphertext_differs_each_time() {
     let dir = TempDir::new("randomised");

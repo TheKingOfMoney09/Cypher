@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Quick Tkinter GUI for Cypher, the key-scrambled Gödel cipher.
 
+Everything is text: encode a message into either a giant decimal number or
+Base64 text, and decode by pasting that text back. No files are read or
+written by the GUI.
+
 It is a thin front-end over the compiled Rust CLI (`target/release/cypher.exe`).
 
 Run from anywhere:
@@ -18,10 +22,14 @@ import sys
 from pathlib import Path
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 
-APP_TITLE = "Cypher — Gödel Cipher"
+APP_TITLE = "Cypher — Gödel Cipher (text only)"
 TIMEOUT_SECONDS = 120
+
+FORMATS = ("number", "base64")
+TAB_TITLES = {"number": "Giant Number", "base64": "Base64"}
+NOUNS = {"number": "number", "base64": "Base64"}
 
 
 # ---------------------------------------------------------------------------
@@ -54,13 +62,6 @@ def find_binary() -> Path | None:
     return Path(found) if found else None
 
 
-def default_output_path() -> Path:
-    repo_root = Path(__file__).resolve().parent.parent
-    if (repo_root / "Cargo.toml").is_file():
-        return repo_root / "message.godel"
-    return Path.cwd() / "message.godel"
-
-
 class CypherError(Exception):
     """A user-facing error from the cypher backend."""
 
@@ -90,49 +91,51 @@ def _error_text(proc: subprocess.CompletedProcess[bytes]) -> str:
     return err
 
 
-def encode_message(binary: Path, key: str, message: str, output_path: Path) -> str:
-    """Encrypt/encode `message` under `key` and write `output_path`.
+def _status_text(proc: subprocess.CompletedProcess[bytes]) -> str:
+    status = proc.stderr.decode("utf-8", errors="replace").strip()
+    return " — ".join(line.strip() for line in status.splitlines() if line.strip())
 
-    Returns the CLI status text (token count, timing, saved path).
+
+def encode_text(
+    binary: Path, key: str, message: str, fmt: str
+) -> tuple[str, str]:
+    """Encode `message` under `key` and return `(encoded_text, status)`.
+
+    `fmt` is ``"number"`` (giant decimal integer text) or ``"base64"``.
     """
+    if fmt not in FORMATS:
+        raise ValueError(f"unknown format: {fmt}")
     if key == "":
         raise CypherError("Enter a secret key (it cannot be empty).")
-    proc = _run_cypher(binary, ["encode", str(output_path)], key + "\n" + message)
+    proc = _run_cypher(binary, [f"encode-{fmt}"], key + "\n" + message)
     if proc.returncode != 0:
         raise CypherError(_error_text(proc))
-    return proc.stdout.decode("utf-8", errors="replace").strip()
+    encoded = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not encoded:
+        raise CypherError("cypher returned no encoded text.")
+    return encoded, _status_text(proc)
 
 
-def decode_message(binary: Path, key: str, input_path: Path) -> tuple[str, str]:
-    """Decode `input_path` under `key`.
+def decode_text(
+    binary: Path, key: str, encoded: str, fmt: str
+) -> tuple[str, str]:
+    """Decode encoded text under `key` and return `(message, status)`.
 
     Any non-empty key succeeds: the right key returns the original text, a
-    different key returns a different arrangement of the tokens. Returns
-    `(decoded_message, status_text)`.
+    different key returns a different arrangement of the tokens.
     """
+    if fmt not in FORMATS:
+        raise ValueError(f"unknown format: {fmt}")
     if key == "":
         raise CypherError("Enter a secret key (it cannot be empty).")
-    if not input_path.is_file():
-        raise CypherError(f"File not found: {input_path}")
-
-    proc = _run_cypher(binary, ["decode", str(input_path)], key + "\n")
+    encoded = encoded.strip()
+    if not encoded:
+        raise CypherError(f"Paste the encoded {NOUNS[fmt]} text first.")
+    proc = _run_cypher(binary, [f"decode-{fmt}"], key + "\n" + encoded)
     if proc.returncode != 0:
         raise CypherError(_error_text(proc))
-
-    out = proc.stdout.decode("utf-8", errors="replace")
-    marker = "Message: "
-    index = out.find(marker)
-    if index == -1:
-        raise CypherError("Unexpected output from cypher:\n" + out.strip())
-
-    status = out[:index].strip()
-    message = out[index + len(marker) :]
-    # The CLI prints the message with `println!`, which adds one newline.
-    if message.endswith("\r\n"):
-        message = message[:-2]
-    elif message.endswith("\n"):
-        message = message[:-1]
-    return message, status
+    message = proc.stdout.decode("utf-8", errors="replace")
+    return message, _status_text(proc)
 
 
 # ---------------------------------------------------------------------------
@@ -144,9 +147,13 @@ class CypherApp:
     def __init__(self, root: tk.Tk, binary: Path | None) -> None:
         self.root = root
         self.binary = binary
+        self.tab_order = list(FORMATS)
+        self.tabs: dict[str, dict[str, tk.Text]] = {}
+        self.action_buttons: list[ttk.Button] = []
+
         self.root.title(APP_TITLE)
-        self.root.geometry("820x640")
-        self.root.minsize(660, 520)
+        self.root.geometry("940x780")
+        self.root.minsize(720, 600)
 
         style = ttk.Style(self.root)
         style.configure("Action.TButton", padding=(14, 6))
@@ -154,14 +161,10 @@ class CypherApp:
 
         self.key_var = tk.StringVar()
         self.show_key_var = tk.BooleanVar(value=False)
-        self.encode_path_var = tk.StringVar(value=str(default_output_path()))
-        self.decode_path_var = tk.StringVar()
-        self.status_var = tk.StringVar(value="Ready.")
+        self.status_var = tk.StringVar(value="Ready — text only, nothing is saved to disk.")
 
         self._build_ui()
         self._apply_binary_state()
-
-        self.root.bind("<Control-Return>", self._on_ctrl_enter)
         self.key_entry.focus_set()
 
     # ----- layout ---------------------------------------------------------
@@ -184,96 +187,114 @@ class CypherApp:
             variable=self.show_key_var,
             command=self._toggle_key_visibility,
         ).pack(side=tk.LEFT)
+        ttk.Label(
+            key_row,
+            text="Text only — nothing is saved to disk",
+            style="Hint.TLabel",
+        ).pack(side=tk.LEFT, padx=(16, 0))
+        self.key_entry.bind(
+            "<Control-Return>", lambda _e: self._shortcut(None, encode=True)
+        )
+        self.key_entry.bind(
+            "<Control-Shift-Return>", lambda _e: self._shortcut(None, encode=False)
+        )
 
-        # Tabs.
+        # Tabs: Giant Number and Base64.
         self.notebook = ttk.Notebook(main)
         self.notebook.pack(fill=tk.BOTH, expand=True, pady=(12, 8))
-        self._build_encode_tab()
-        self._build_decode_tab()
+        self._build_text_tab(
+            "number",
+            "  Giant Number  ",
+            "Giant number (decimal text):",
+        )
+        self._build_text_tab(
+            "base64",
+            "  Base64  ",
+            "Base64 text:",
+        )
 
         # Status bar.
         self.status_label = ttk.Label(
-            main, textvariable=self.status_var, relief=tk.SUNKEN, anchor=tk.W, padding=(8, 4)
+            main,
+            textvariable=self.status_var,
+            relief=tk.SUNKEN,
+            anchor=tk.W,
+            padding=(8, 4),
         )
         self.status_label.pack(fill=tk.X)
 
-    def _build_encode_tab(self) -> None:
+    def _build_text_tab(self, fmt: str, tab_title: str, encoded_label: str) -> None:
+        noun = NOUNS[fmt]
         tab = ttk.Frame(self.notebook, padding=12)
-        self.notebook.add(tab, text="  Encode  ")
+        self.notebook.add(tab, text=tab_title)
 
-        ttk.Label(tab, text="Message to encode (plaintext):").pack(anchor=tk.W)
-        self.message_text = tk.Text(
-            tab, height=11, wrap=tk.WORD, undo=True, font=("Consolas", 10)
-        )
-        self.message_text.pack(fill=tk.BOTH, expand=True, pady=(4, 10))
+        # Plaintext message box.
+        message_header = ttk.Frame(tab)
+        message_header.pack(fill=tk.X)
+        ttk.Label(message_header, text="Message (plain text):").pack(side=tk.LEFT)
+        ttk.Button(
+            message_header,
+            text="Copy message",
+            command=lambda: self._copy_message(fmt),
+        ).pack(side=tk.RIGHT)
 
-        file_row = ttk.Frame(tab)
-        file_row.pack(fill=tk.X)
-        ttk.Label(file_row, text="Output file:").pack(side=tk.LEFT)
-        ttk.Entry(file_row, textvariable=self.encode_path_var).pack(
-            side=tk.LEFT, fill=tk.X, expand=True, padx=8
+        message_text = tk.Text(
+            tab, height=8, wrap=tk.WORD, undo=True, font=("Consolas", 10)
         )
-        ttk.Button(file_row, text="Browse…", command=self._choose_encode_file).pack(
-            side=tk.LEFT
-        )
+        message_text.pack(fill=tk.BOTH, expand=True, pady=(4, 8))
 
+        # Encode / decode buttons.
         action_row = ttk.Frame(tab)
-        action_row.pack(fill=tk.X, pady=(12, 0))
-        ttk.Label(
+        action_row.pack(fill=tk.X, pady=(0, 8))
+        encode_button = ttk.Button(
             action_row,
-            text="Encodes to a .godel file you can share or store.",
-            style="Hint.TLabel",
-        ).pack(side=tk.LEFT)
-        self.encode_button = ttk.Button(
-            action_row,
-            text="Encode and Save",
+            text=f"Encode to {noun}  ▸",
             style="Action.TButton",
-            command=self._encode,
+            command=lambda: self._encode(fmt),
         )
-        self.encode_button.pack(side=tk.RIGHT)
-
-    def _build_decode_tab(self) -> None:
-        tab = ttk.Frame(self.notebook, padding=12)
-        self.notebook.add(tab, text="  Decode  ")
-
-        ttk.Label(tab, text="Cypher file (.godel):").pack(anchor=tk.W)
-        file_row = ttk.Frame(tab)
-        file_row.pack(fill=tk.X, pady=(4, 10))
-        ttk.Entry(file_row, textvariable=self.decode_path_var).pack(
-            side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8)
+        encode_button.pack(side=tk.LEFT)
+        decode_button = ttk.Button(
+            action_row,
+            text=f"◂  Decode {noun} to message",
+            command=lambda: self._decode(fmt),
         )
-        ttk.Button(file_row, text="Browse…", command=self._choose_decode_file).pack(
-            side=tk.LEFT
-        )
-
-        action_row = ttk.Frame(tab)
-        action_row.pack(fill=tk.X)
+        decode_button.pack(side=tk.LEFT, padx=(8, 0))
         ttk.Label(
             action_row,
-            text="Wrong key? It still decodes — to a different arrangement.",
-            style="Hint.TLabel",
-        ).pack(side=tk.LEFT)
-        self.decode_button = ttk.Button(
-            action_row, text="Decode", style="Action.TButton", command=self._decode
-        )
-        self.decode_button.pack(side=tk.RIGHT)
-
-        ttk.Label(tab, text="Decoded message:").pack(anchor=tk.W, pady=(12, 0))
-        self.result_text = tk.Text(
-            tab, height=11, wrap=tk.WORD, font=("Consolas", 10), state=tk.DISABLED
-        )
-        self.result_text.pack(fill=tk.BOTH, expand=True, pady=(4, 8))
-
-        result_row = ttk.Frame(tab)
-        result_row.pack(fill=tk.X)
-        ttk.Button(result_row, text="Copy result", command=self._copy_result).pack(
-            side=tk.LEFT
-        )
-        ttk.Label(
-            result_row,
-            text="Ctrl+Enter runs the action for the current tab.",
+            text="Ctrl+Enter encode  ·  Ctrl+Shift+Enter decode",
             style="Hint.TLabel",
         ).pack(side=tk.RIGHT)
+
+        # Encoded text box (editable so text can be pasted in for decoding).
+        encoded_header = ttk.Frame(tab)
+        encoded_header.pack(fill=tk.X)
+        ttk.Label(encoded_header, text=encoded_label).pack(side=tk.LEFT)
+        ttk.Button(
+            encoded_header,
+            text=f"Copy {noun}",
+            command=lambda: self._copy_encoded(fmt),
+        ).pack(side=tk.RIGHT)
+
+        encoded_text = tk.Text(
+            tab, height=8, wrap=tk.CHAR, undo=False, font=("Consolas", 10)
+        )
+        encoded_text.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+
+        message_text.bind(
+            "<Control-Return>", lambda _e: self._shortcut(fmt, encode=True)
+        )
+        message_text.bind(
+            "<Control-Shift-Return>", lambda _e: self._shortcut(fmt, encode=False)
+        )
+        encoded_text.bind(
+            "<Control-Return>", lambda _e: self._shortcut(fmt, encode=True)
+        )
+        encoded_text.bind(
+            "<Control-Shift-Return>", lambda _e: self._shortcut(fmt, encode=False)
+        )
+
+        self.tabs[fmt] = {"message": message_text, "encoded": encoded_text}
+        self.action_buttons.extend([encode_button, decode_button])
 
     # ----- state / status -------------------------------------------------
 
@@ -284,8 +305,8 @@ class CypherApp:
             "cypher binary not found — run 'cargo build --release' in the Cypher folder.",
             error=True,
         )
-        self.encode_button.configure(state=tk.DISABLED)
-        self.decode_button.configure(state=tk.DISABLED)
+        for button in self.action_buttons:
+            button.configure(state=tk.DISABLED)
         self.root.after(200, self._show_missing_binary)
 
     def _show_missing_binary(self) -> None:
@@ -308,133 +329,100 @@ class CypherApp:
         except tk.TclError:
             pass
 
+    def _set_busy(self, busy: bool) -> None:
+        self.root.configure(cursor="watch" if busy else "")
+        if busy:
+            self.root.update_idletasks()
+
+    def _current_format(self) -> str:
+        return self.tab_order[self.notebook.index(self.notebook.select())]
+
     # ----- actions --------------------------------------------------------
 
     def _toggle_key_visibility(self) -> None:
         self.key_entry.configure(show="" if self.show_key_var.get() else "*")
 
-    def _choose_encode_file(self) -> None:
-        current = self.encode_path_var.get().strip()
-        initial = Path(current) if current else default_output_path()
-        chosen = filedialog.asksaveasfilename(
-            parent=self.root,
-            title="Save Cypher file",
-            initialdir=str(initial.parent) if initial.parent.is_dir() else None,
-            initialfile=initial.name or "message.godel",
-            defaultextension=".godel",
-            filetypes=[("Cypher files", "*.godel"), ("All files", "*.*")],
-        )
-        if chosen:
-            self.encode_path_var.set(chosen)
-
-    def _choose_decode_file(self) -> None:
-        current = self.decode_path_var.get().strip()
-        initial = Path(current) if current else default_output_path()
-        chosen = filedialog.askopenfilename(
-            parent=self.root,
-            title="Open Cypher file",
-            initialdir=str(initial.parent) if initial.parent.is_dir() else None,
-            filetypes=[("Cypher files", "*.godel"), ("All files", "*.*")],
-        )
-        if chosen:
-            self.decode_path_var.set(chosen)
-
-    def _encode(self) -> None:
+    def _encode(self, fmt: str) -> None:
         if self.binary is None:
             return
+        tab = self.tabs[fmt]
         key = self.key_var.get()
-        message = self.message_text.get("1.0", "end-1c")
-        raw_path = self.encode_path_var.get().strip()
-        if not raw_path:
-            self._choose_encode_file()
-            raw_path = self.encode_path_var.get().strip()
-            if not raw_path:
-                return
-        path = Path(raw_path).expanduser()
+        message = tab["message"].get("1.0", "end-1c")
+        noun = NOUNS[fmt]
 
-        if path.exists() and not messagebox.askyesno(
-            "Overwrite file?",
-            f"{path}\nalready exists.\n\nOverwrite it?",
-            parent=self.root,
-        ):
-            return
-
-        self.root.configure(cursor="watch")
-        self.root.update_idletasks()
+        self._set_busy(True)
         try:
-            status = encode_message(self.binary, key, message, path)
+            encoded, status = encode_text(self.binary, key, message, fmt)
         except subprocess.TimeoutExpired:
-            self._report_error("Encode failed", "cypher timed out.")
+            self._report_error(f"Encode to {noun} failed", "cypher timed out.")
             return
         except (CypherError, OSError) as exc:
-            self._report_error("Encode failed", str(exc))
+            self._report_error(f"Encode to {noun} failed", str(exc))
             return
         finally:
-            self.root.configure(cursor="")
+            self._set_busy(False)
 
-        summary = " — ".join(line.strip() for line in status.splitlines() if line.strip())
-        self._set_status(summary)
-        # Handy: pre-fill the decode tab with what was just written.
-        self.decode_path_var.set(str(path))
-        messagebox.showinfo("Encoded", status, parent=self.root)
+        self._set_widget_text(tab["encoded"], encoded)
+        self._set_status(
+            f"Encoded to {noun}: {status}" if status else f"Encoded to {noun}."
+        )
 
-    def _decode(self) -> None:
+    def _decode(self, fmt: str) -> None:
         if self.binary is None:
             return
+        tab = self.tabs[fmt]
         key = self.key_var.get()
-        raw_path = self.decode_path_var.get().strip()
-        if not raw_path:
-            self._choose_decode_file()
-            raw_path = self.decode_path_var.get().strip()
-            if not raw_path:
-                return
-        path = Path(raw_path).expanduser()
+        encoded = tab["encoded"].get("1.0", "end-1c")
+        noun = NOUNS[fmt]
 
-        self.root.configure(cursor="watch")
-        self.root.update_idletasks()
+        self._set_busy(True)
         try:
-            message, status = decode_message(self.binary, key, path)
+            message, status = decode_text(self.binary, key, encoded, fmt)
         except subprocess.TimeoutExpired:
-            self._report_error("Decode failed", "cypher timed out.")
+            self._report_error(f"Decode from {noun} failed", "cypher timed out.")
             return
         except (CypherError, OSError) as exc:
-            self._clear_result()
-            self._report_error("Decode failed", str(exc))
+            self._report_error(f"Decode from {noun} failed", str(exc))
             return
         finally:
-            self.root.configure(cursor="")
+            self._set_busy(False)
 
-        self._set_result(message)
-        self._set_status(status or "Decoded.")
+        self._set_widget_text(tab["message"], message)
+        self._set_status(status or f"Decoded from {noun}.")
 
-    def _copy_result(self) -> None:
-        text = self.result_text.get("1.0", "end-1c")
+    def _copy_message(self, fmt: str) -> None:
+        self._copy_widget(self.tabs[fmt]["message"], f"{TAB_TITLES[fmt]} message")
+
+    def _copy_encoded(self, fmt: str) -> None:
+        self._copy_widget(
+            self.tabs[fmt]["encoded"], f"{TAB_TITLES[fmt]} encoded text"
+        )
+
+    def _copy_widget(self, widget: tk.Text, label: str) -> None:
+        text = widget.get("1.0", "end-1c")
         if not text:
-            self._set_status("Nothing to copy yet — decode a file first.")
+            self._set_status(f"Nothing to copy — {label} is empty.")
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.root.update_idletasks()
-        self._set_status("Decoded message copied to clipboard.")
+        self._set_status(f"Copied {label} to clipboard ({len(text):,} characters).")
 
-    def _set_result(self, text: str) -> None:
-        self.result_text.configure(state=tk.NORMAL)
-        self.result_text.delete("1.0", tk.END)
-        self.result_text.insert("1.0", text)
-        self.result_text.configure(state=tk.DISABLED)
-
-    def _clear_result(self) -> None:
-        self._set_result("")
+    @staticmethod
+    def _set_widget_text(widget: tk.Text, text: str) -> None:
+        widget.delete("1.0", tk.END)
+        widget.insert("1.0", text)
 
     def _report_error(self, title: str, message: str) -> None:
         self._set_status(f"{title}: {message}", error=True)
         messagebox.showerror(title, message, parent=self.root)
 
-    def _on_ctrl_enter(self, _event: tk.Event) -> str:
-        if self.notebook.index(self.notebook.select()) == 0:
-            self._encode()
+    def _shortcut(self, fmt: str | None, encode: bool) -> str:
+        target = fmt if fmt is not None else self._current_format()
+        if encode:
+            self._encode(target)
         else:
-            self._decode()
+            self._decode(target)
         return "break"
 
 
