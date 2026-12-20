@@ -155,7 +155,7 @@ Measured on Windows 11, Rust 1.100.1, `--release`:
 | "the the …" × 300 (regression test for the 256-token bug) | 300 | 102,362 B | ~195 ms | ~1.28 s |
 | 1024 random symbols (worst case, benchmark) | — | ~185 KB | ~0.32 s | ~3.4 s |
 
-Short-message time is dominated by Argon2id (~19 MiB, 2 iterations); decoding grows roughly quadratically with the number of symbols because of big-integer division.
+Short-message time is dominated by Argon2id (~19 MiB, 2 iterations); decoding grows roughly quadratically with the number of symbols because of big-integer division. File sizes vary by a few hundred bytes from run to run because the ciphertext bytes — and therefore the Gödel exponents — are random.
 
 ---
 
