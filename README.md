@@ -161,6 +161,23 @@ Useful for long or multi-line messages. The key is still read from the terminal 
 .\target\release\cypher.exe encode letter.godel --message-file letter.txt
 ```
 
+### Quick GUI (Python)
+
+`scripts/cypher_gui.py` is a small Tkinter front-end for the compiled binary. It needs no third-party packages — only Python 3 with the standard `tkinter` module and a built `cypher` executable.
+
+```powershell
+# from the project folder
+python scripts\cypher_gui.py
+# or, on Windows, without a console window:
+pythonw scripts\cypher_gui.py
+```
+
+- **Encode tab:** enter the secret key and a message, choose where to save the `.godel` file, then click **Encode and Save** (or press `Ctrl+Enter`).
+- **Decode tab:** enter any secret key, pick a `.godel` file, then click **Decode**. The right key shows the original message; a different key shows a different arrangement and still succeeds. **Copy result** copies the decoded text.
+- The GUI uses the first `cypher.exe` it finds under `target\release`, `target\debug`, or on `PATH`. Set the `CYPHER_BIN` environment variable to point at a specific executable.
+
+If the binary has not been built yet, the GUI reports that and tells you to run `cargo build --release`.
+
 ---
 
 ## Limits and performance
@@ -234,6 +251,7 @@ Cypher/
 ├── .gitignore
 ├── .github/workflows/ci.yml
 ├── scripts/
+│   ├── cypher_gui.py     # quick Tkinter GUI front-end
 │   ├── demo.ps1          # end-to-end walkthrough
 │   └── run-tests.ps1     # fmt + clippy + test + release build
 ├── src/
